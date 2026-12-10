@@ -68,16 +68,7 @@ jobs:
         chmod +x $DIY_P1_SH
         cd openwrt
         $GITHUB_WORKSPACE/$DIY_P1_SH
-        
-    - name: Clean duplicate feeds
-      run: |
-        cd openwrt
-        sed -i '/helloworld/d' feeds.conf.default
-        # 保险起见，顺便清理可能存在的 Windows 换行符
-        sed -i 's/\r$//' feeds.conf.default
-        # 打印出来确认一下，日志里能看到最终内容
-        cat feeds.conf.default
-        
+
     - name: Update feeds
       run: cd openwrt && ./scripts/feeds update -a
 
