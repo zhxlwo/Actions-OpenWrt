@@ -12,3 +12,6 @@
 
 # Modify default IP
 #sed -i 's/192.168.1.1/192.168.50.5/g' package/base-files/files/bin/config_generate
+
+# 强制禁用导致编译失败的 ddnsto 包
+./scripts/config --disable PACKAGE_ddnsto
