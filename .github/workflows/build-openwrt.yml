@@ -54,7 +54,12 @@ jobs:
         sudo timedatectl set-timezone "$TZ"
         sudo mkdir -p /workdir
         sudo chown $USER:$GROUPS /workdir
-
+# ========== 更新node版本 ==========
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        
     - name: Clone source code
       working-directory: /workdir
       run: |
