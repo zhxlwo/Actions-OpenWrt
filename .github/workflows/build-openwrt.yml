@@ -86,10 +86,10 @@ jobs:
         if [ -d "feeds/packages/net/open-app-filter" ]; then
           echo "Fixing del_timer_sync for kernel 6.15+"
           find feeds/packages/net/open-app-filter -name "*.c" -exec sed -i 's/del_timer_sync/timer_delete_sync/g' {} +
-      
-          echo "Disabling -Werror=missing-prototypes for open-app-filter"
-          sed -i '/include \$(TOPDIR)\/rules.mk/a PKGFIX_CFLAGS += -Wno-error=missing-prototypes' feeds/packages/net/open-app-filter/Makefile
-         else
+          
+          echo "正在通过 KERNEL_MAKE_FLAGS 传递 KCFLAGS 以屏蔽 missing-prototypes 错误..."
+          sed -i '/include \$(TOPDIR)\/rules.mk/a KERNEL_MAKE_FLAGS += KCFLAGS="-Wno-error=missing-prototypes"' feeds/packages/net/open-app-filter/Makefile
+        else
           echo "open-app-filter directory not found, skipping patch."
         fi
     - name: Load custom configuration
