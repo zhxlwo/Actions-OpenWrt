@@ -79,7 +79,19 @@ jobs:
 
     - name: Install feeds
       run: cd openwrt && ./scripts/feeds install -a
-
+# ========== open-app-filter编译依赖内核版本 ==========
+    - name: Patch open-app-filter for Kernel 6.18
+      run: |
+        cd openwrt
+        if [ -d "feeds/packages/net/open-app-filter" ]; then
+          echo "Fixing del_timer_sync for kernel 6.15+"
+          find feeds/packages/net/open-app-filter -name "*.c" -exec sed -i 's/del_timer_sync/timer_delete_sync/g' {} +
+      
+          echo "Disabling -Werror=missing-prototypes for open-app-filter"
+          sed -i '/include \$(TOPDIR)\/rules.mk/a PKGFIX_CFLAGS += -Wno-error=missing-prototypes' feeds/packages/net/open-app-filter/Makefile
+         else
+          echo "open-app-filter directory not found, skipping patch."
+        fi
     - name: Load custom configuration
       run: |
         [ -e files ] && mv files openwrt/files
