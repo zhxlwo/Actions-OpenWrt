@@ -97,7 +97,7 @@ jobs:
         cd openwrt
         # 为 nmap 添加 python-setuptools 构建依赖
         sed -i '/PKG_NAME:=nmap/a PKG_BUILD_DEPENDS:=python-setuptools/host' feeds/packages/net/nmap/Makefile
-           - name: Load custom configuration
+     - name: Load custom configuration
       run: |
         [ -e files ] && mv files openwrt/files
         [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
