@@ -15,3 +15,4 @@
 
 # 强制禁用导致编译失败的 ddnsto 包
 rm -rf feeds/small8/ddnsto
+echo "CONFIG_CCACHE=y" >> .config
