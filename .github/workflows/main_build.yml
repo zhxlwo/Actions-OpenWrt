@@ -139,7 +139,7 @@ jobs:
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
 
-    # 核心编译：每 10 分钟打印一次进度和错误
+    # 核心编译：每 10 分钟打印一次进度和错误，失败时打印报错并上传完整日志
     - name: Compile the firmware
       id: compile
       timeout-minutes: 330
@@ -157,13 +157,16 @@ jobs:
           timeout "$timeout_sec" make -j"$threads" > "$log_file" 2>&1 &
           local build_pid=$!
 
-          # 每隔 600 秒（10 分钟）打印一次心跳
+          # 每 600 秒（10 分钟）打印一次心跳
           (
+            trap 'exit 0' TERM INT
             while kill -0 "$build_pid" 2>/dev/null; do
-              sleep 600
+              sleep 600 &
+              sleep_pid=$!
+              wait "$sleep_pid" 2>/dev/null
+
               if kill -0 "$build_pid" 2>/dev/null; then
-                local err_cnt
-                err_cnt=$(grep -ciE "error:|Error [0-9]+|fatal error:|FAILED" "$log_file" 2>/dev/null)
+                err_cnt=$(grep -ciE "error:|Error [0-9]+|fatal error:|FAILED" "$log_file" 2>/dev/null || true)
                 echo "::group::⏱️ 编译进度 $(date '+%H:%M:%S') [线程: ${threads}]"
                 echo "日志大小: $(du -h "$log_file" 2>/dev/null | cut -f1) | 剩余空间: $(df -h /workdir | awk 'NR==2{print $4}') | 累计报错行: ${err_cnt:-0}"
                 echo "当前正在编译(最后 5 行):"
@@ -180,8 +183,8 @@ jobs:
 
           wait "$build_pid"
           local status=$?
-          kill "$monitor_pid" 2>/dev/null
-          wait "$monitor_pid" 2>/dev/null
+          kill "$monitor_pid" 2>/dev/null || true
+          wait "$monitor_pid" 2>/dev/null || true
           return $status
         }
 
@@ -213,6 +216,9 @@ jobs:
             else
               echo "::group::多线程编译最后 150 行"
               tail -n 150 build.log
+              echo "::endgroup::"
+              echo "::group::多线程关键报错上下文"
+              grep -n -C 5 -iE "error:|Error [0-9]+|fatal error:|FAILED" build.log | tail -n 80
               echo "::endgroup::"
             fi
             exit 1
@@ -246,10 +252,14 @@ jobs:
         path: |
           /workdir/openwrt/build.log
           /workdir/openwrt/build_single.log
+          /workdir/openwrt/download.log
+          /workdir/openwrt/feeds.log
+          /workdir/openwrt/install.log
+        if-no-files-found: ignore
         retention-days: 3
 
     - name: Check space usage
-      if: (!cancelled())
+      if: always()
       run: df -hT
 
     - name: Upload bin directory
