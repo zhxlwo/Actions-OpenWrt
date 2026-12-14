@@ -129,6 +129,7 @@ jobs:
       run: |
         cd openwrt
         make defconfig > /dev/null 2>&1
+        echo "CONFIG_CCACHE=y" >> .config
         echo "Downloading source packages..."
         make download -j8 > download.log 2>&1
 
@@ -239,6 +240,7 @@ jobs:
     - name: Save ccache
       if: always()
       uses: actions/cache/save@v4
+      continue-on-error: true
       with:
         path: /workdir/openwrt/.ccache
         key: ${{ steps.cache-restore.outputs.cache-primary-key }}
