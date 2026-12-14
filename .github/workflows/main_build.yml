@@ -64,7 +64,7 @@ jobs:
       uses: actions/setup-node@v4
       with:
         node-version: 22
-        
+
     - name: Clone source code
       working-directory: /workdir
       run: |
@@ -72,12 +72,12 @@ jobs:
         git clone $REPO_URL -b $REPO_BRANCH openwrt
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
-    # 缓存 dl 目录（下载的源码包）
+    # 缓存 dl 目录：用 run_id 作为新 key，同时通过 restore-keys 继承旧缓存
     - name: Cache OpenWrt dl
       uses: actions/cache@v4
       with:
         path: /workdir/openwrt/dl
-        key: ${{ runner.os }}-dl-${{ hashFiles('/workdir/openwrt/.config') }}
+        key: ${{ runner.os }}-dl-${{ github.run_id }}
         restore-keys: |
           ${{ runner.os }}-dl-
 
@@ -113,12 +113,13 @@ jobs:
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
-    # 缓存 ccache（极大提升二次编译速度，前提是 .config 中有 CONFIG_CCACHE=y）
-    - name: Cache ccache
-      uses: actions/cache@v4
+    # 编译前恢复 ccache
+    - name: Restore ccache
+      id: cache-restore
+      uses: actions/cache/restore@v4
       with:
         path: /workdir/openwrt/.ccache
-        key: ${{ runner.os }}-ccache-${{ github.sha }}
+        key: ${{ runner.os }}-ccache-${{ github.run_id }}
         restore-keys: |
           ${{ runner.os }}-ccache-
 
@@ -130,42 +131,122 @@ jobs:
         make defconfig > /dev/null 2>&1
         echo "Downloading source packages..."
         make download -j8 > download.log 2>&1
-        
+
         echo "::group::Download Warnings/Errors"
         grep -iE "error|warning|fail" download.log || echo "No warnings or errors found."
         echo "::endgroup::"
-        
+
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
 
-    # 核心编译（精简日志，失败打印最后 150 行，成功提取警告）
+    # 核心编译：每 10 分钟打印一次进度和错误
     - name: Compile the firmware
       id: compile
+      timeout-minutes: 330
       run: |
+        set +e
         cd openwrt
-        echo -e "Compiling with $(nproc) threads..."
-        
-        # 将正常输出重定向到 build.log
-        make -j$(nproc) > build.log 2>&1
-        if [ $? -ne 0 ]; then
-          echo "::warning::Multi-thread compile failed, falling back to single-thread..."
-          make -j1 > build.log 2>&1
-          if [ $? -ne 0 ]; then
-            echo "::error::Compile failed! Showing the last 150 lines of the log:"
-            tail -n 150 build.log
+        export CCACHE_DIR=/workdir/openwrt/.ccache
+
+        run_compile_with_heartbeat() {
+          local threads="$1"
+          local log_file="$2"
+          local timeout_sec="$3"
+
+          echo "🚀 开始编译 (线程: ${threads}, 日志: ${log_file}, 超时: ${timeout_sec}s)..."
+          timeout "$timeout_sec" make -j"$threads" > "$log_file" 2>&1 &
+          local build_pid=$!
+
+          # 每隔 600 秒（10 分钟）打印一次心跳
+          (
+            while kill -0 "$build_pid" 2>/dev/null; do
+              sleep 600
+              if kill -0 "$build_pid" 2>/dev/null; then
+                local err_cnt
+                err_cnt=$(grep -ciE "error:|Error [0-9]+|fatal error:|FAILED" "$log_file" 2>/dev/null)
+                echo "::group::⏱️ 编译进度 $(date '+%H:%M:%S') [线程: ${threads}]"
+                echo "日志大小: $(du -h "$log_file" 2>/dev/null | cut -f1) | 剩余空间: $(df -h /workdir | awk 'NR==2{print $4}') | 累计报错行: ${err_cnt:-0}"
+                echo "当前正在编译(最后 5 行):"
+                tail -n 5 "$log_file" 2>/dev/null
+                if [ "${err_cnt:-0}" -gt 0 ]; then
+                  echo "⚠️ 最近捕获的错误:"
+                  grep -iE "error:|Error [0-9]+|fatal error:|FAILED" "$log_file" | tail -n 5
+                fi
+                echo "::endgroup::"
+              fi
+            done
+          ) &
+          local monitor_pid=$!
+
+          wait "$build_pid"
+          local status=$?
+          kill "$monitor_pid" 2>/dev/null
+          wait "$monitor_pid" 2>/dev/null
+          return $status
+        }
+
+        # 1. 多线程编译（最多 310 分钟 = 18600 秒）
+        run_compile_with_heartbeat "$(nproc)" "build.log" 18600
+        BUILD_STATUS=$?
+
+        if [ $BUILD_STATUS -eq 124 ]; then
+          echo "::error::多线程编译超时！最后 200 行日志："
+          tail -n 200 build.log
+          exit 1
+        fi
+
+        # 2. 多线程失败则降级单线程续编（最多 120 分钟 = 7200 秒）
+        if [ $BUILD_STATUS -ne 0 ]; then
+          echo "::warning::多线程编译失败 (退出码 $BUILD_STATUS)，降级为单线程续编..."
+          run_compile_with_heartbeat 1 "build_single.log" 7200
+          SINGLE_STATUS=$?
+
+          if [ $SINGLE_STATUS -ne 0 ]; then
+            echo "::error::编译失败！输出关键报错信息："
+            if [ -s build_single.log ]; then
+              echo "::group::单线程编译最后 150 行"
+              tail -n 150 build_single.log
+              echo "::endgroup::"
+              echo "::group::单线程关键报错上下文"
+              grep -n -C 5 -iE "error:|Error [0-9]+|fatal error:|FAILED" build_single.log | tail -n 80
+              echo "::endgroup::"
+            else
+              echo "::group::多线程编译最后 150 行"
+              tail -n 150 build.log
+              echo "::endgroup::"
+            fi
             exit 1
           fi
         fi
-        
-        echo "Compile successful."
-        echo "::group::Compile Warnings"
-        grep -iE "warning" build.log | head -n 50 || echo "No warnings found."
+
+        echo "✅ 编译成功！"
+        echo "::group::⚠️ 编译警告汇总 (前 50 条)"
+        grep -iE "warning:" build.log | head -n 50 || echo "无警告"
         echo "::endgroup::"
 
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+
+    # 无论成功失败都保存 ccache
+    - name: Save ccache
+      if: always()
+      uses: actions/cache/save@v4
+      with:
+        path: /workdir/openwrt/.ccache
+        key: ${{ steps.cache-restore.outputs.cache-primary-key }}
+
+    # 失败或取消时上传完整日志，方便排查
+    - name: Upload build log if failed
+      if: failure() || cancelled()
+      uses: actions/upload-artifact@v4
+      with:
+        name: Build_Failure_Log
+        path: |
+          /workdir/openwrt/build.log
+          /workdir/openwrt/build_single.log
+        retention-days: 3
 
     - name: Check space usage
       if: (!cancelled())
