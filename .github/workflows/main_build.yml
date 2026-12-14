@@ -5,7 +5,7 @@
 # See /LICENSE for more information.
 #
 
-name: Build OpenWrt
+name: Main Build OpenWrt
 
 on:
   repository_dispatch:
