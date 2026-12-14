@@ -189,7 +189,7 @@ jobs:
         }
 
         # 1. 多线程编译（最多 310 分钟 = 18600 秒）
-        run_compile_with_heartbeat "$(nproc)" "build.log" 18600
+        run_compile_with_heartbeat 1 "build.log" 18600
         BUILD_STATUS=$?
 
         if [ $BUILD_STATUS -eq 124 ]; then
