@@ -5,7 +5,7 @@
 # See /LICENSE for more information.
 #
 
-name: Main Build OpenWrt
+name: Build OpenWrt
 
 on:
   repository_dispatch:
@@ -38,7 +38,7 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4
 
-    # 【优化点 1】清理磁盘空间，防止后期打包时 No space left on device
+    # 清理磁盘空间，防止空间不足导致打包失败
     - name: Free Disk Space (Ubuntu)
       uses: jlumbroso/free-disk-space@main
       with:
@@ -72,7 +72,7 @@ jobs:
         git clone $REPO_URL -b $REPO_BRANCH openwrt
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
-    # 【优化点 2】缓存 dl 目录（下载的源码包），避免重复下载
+    # 缓存 dl 目录（下载的源码包）
     - name: Cache OpenWrt dl
       uses: actions/cache@v4
       with:
@@ -89,10 +89,14 @@ jobs:
         $GITHUB_WORKSPACE/$DIY_P1_SH
 
     - name: Update feeds
-      run: cd openwrt && ./scripts/feeds update -a
+      run: |
+        cd openwrt && ./scripts/feeds update -a > feeds.log 2>&1
+        grep -iE "error|warning|fail" feeds.log || echo "Feeds update completed."
 
     - name: Install feeds
-      run: cd openwrt && ./scripts/feeds install -a
+      run: |
+        cd openwrt && ./scripts/feeds install -a > install.log 2>&1
+        grep -iE "error|warning|fail" install.log || echo "Feeds install completed."
 
     - name: Load custom configuration
       run: |
@@ -109,7 +113,7 @@ jobs:
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
-    # 【优化点 3】初始化 ccache 缓存（极大提速）
+    # 缓存 ccache（极大提升二次编译速度，前提是 .config 中有 CONFIG_CCACHE=y）
     - name: Cache ccache
       uses: actions/cache@v4
       with:
@@ -118,21 +122,46 @@ jobs:
         restore-keys: |
           ${{ runner.os }}-ccache-
 
+    # 下载源码包（精简日志，只显示警告和错误）
     - name: Download package
       id: package
       run: |
         cd openwrt
-        make defconfig
-        make download -j8
+        make defconfig > /dev/null 2>&1
+        echo "Downloading source packages..."
+        make download -j8 > download.log 2>&1
+        
+        echo "::group::Download Warnings/Errors"
+        grep -iE "error|warning|fail" download.log || echo "No warnings or errors found."
+        echo "::endgroup::"
+        
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
 
+    # 核心编译（精简日志，失败打印最后 150 行，成功提取警告）
     - name: Compile the firmware
       id: compile
       run: |
         cd openwrt
-        echo -e "$(nproc) thread compile"
-        make -j$(nproc) || make -j1 || make -j1 V=s
+        echo -e "Compiling with $(nproc) threads..."
+        
+        # 将正常输出重定向到 build.log
+        make -j$(nproc) > build.log 2>&1
+        if [ $? -ne 0 ]; then
+          echo "::warning::Multi-thread compile failed, falling back to single-thread..."
+          make -j1 > build.log 2>&1
+          if [ $? -ne 0 ]; then
+            echo "::error::Compile failed! Showing the last 150 lines of the log:"
+            tail -n 150 build.log
+            exit 1
+          fi
+        fi
+        
+        echo "Compile successful."
+        echo "::group::Compile Warnings"
+        grep -iE "warning" build.log | head -n 50 || echo "No warnings found."
+        echo "::endgroup::"
+
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
