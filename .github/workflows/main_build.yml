@@ -30,6 +30,10 @@ env:
   UPLOAD_RELEASE: false
   TZ: Asia/Shanghai
 
+permissions:
+  actions: write
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -55,7 +59,7 @@ jobs:
       run: |
         sudo -E apt-get -qq update
         sudo -E apt-get -qq install $(curl -fsSL git.io/depends-ubuntu-2004)
-        sudo -E apt-get -qq install python3-pyelftools -y
+        sudo -E apt-get -qq install python3-pyelftools ccache -y
         sudo timedatectl set-timezone "$TZ"
         sudo mkdir -p /workdir
         sudo chown $USER:$GROUPS /workdir
@@ -72,7 +76,7 @@ jobs:
         git clone $REPO_URL -b $REPO_BRANCH openwrt
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
-    # 缓存 dl 目录：用 run_id 作为新 key，同时通过 restore-keys 继承旧缓存
+    # 缓存 dl 目录
     - name: Cache OpenWrt dl
       uses: actions/cache@v4
       with:
@@ -106,9 +110,26 @@ jobs:
         cd openwrt
         $GITHUB_WORKSPACE/$DIY_P2_SH
 
+    # 修复 xray-core 在 Go 1.23+ 的 //go:linkname 兼容问题
+    - name: Fix xray-core for Go 1.23+
+      run: |
+        cd openwrt
+        XRAY_MK="feeds/packages/net/xray-core/Makefile"
+        if [ -f "$XRAY_MK" ]; then
+          echo "Patching xray-core Makefile..."
+          if grep -q "GO_PKG_LDFLAGS:=" "$XRAY_MK"; then
+            sed -i 's|GO_PKG_LDFLAGS:=|GO_PKG_LDFLAGS:=-checklinkname=0 |' "$XRAY_MK"
+          else
+            sed -i '/include \$(TOPDIR)\/rules.mk/a GO_PKG_LDFLAGS:=-checklinkname=0' "$XRAY_MK"
+          fi
+          grep "GO_PKG_LDFLAGS" "$XRAY_MK" || true
+        else
+          echo "xray-core Makefile not found, skipping."
+        fi
+
     - name: SSH connection to Actions
       uses: P3TERX/ssh2actions@v1.0.0
-      if: (github.event.inputs.ssh == 'true' && github.event.inputs.ssh  != 'false') || contains(github.event.action, 'ssh')
+      if: (github.event.inputs.ssh == 'true' && github.event.inputs.ssh != 'false') || contains(github.event.action, 'ssh')
       env:
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -123,13 +144,21 @@ jobs:
         restore-keys: |
           ${{ runner.os }}-ccache-
 
-    # 下载源码包（精简日志，只显示警告和错误）
+    # 清理 Go 构建缓存，防止 bufio: buffer full
+    - name: Clean Go build cache
+      run: |
+        cd openwrt
+        rm -rf /workdir/openwrt/build_dir/hostpkg/go-build-cache
+        rm -rf /workdir/openwrt/dl/go-mod-cache/cache/download
+        mkdir -p /workdir/openwrt/.gocache
+
+    # 下载源码包
     - name: Download package
       id: package
       run: |
         cd openwrt
-        make defconfig > /dev/null 2>&1
         echo "CONFIG_CCACHE=y" >> .config
+        make defconfig > /dev/null 2>&1
         echo "Downloading source packages..."
         make download -j8 > download.log 2>&1
 
@@ -140,7 +169,7 @@ jobs:
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
 
-    # 核心编译：每 10 分钟打印一次进度和错误，失败时打印报错并上传完整日志
+    # 方案 B：三级兜底编译 + 每 5 分钟心跳 + 实时 make[3] 输出
     - name: Compile the firmware
       id: compile
       timeout-minutes: 330
@@ -148,89 +177,63 @@ jobs:
         set +e
         cd openwrt
         export CCACHE_DIR=/workdir/openwrt/.ccache
+        export GOCACHE=/workdir/openwrt/.gocache
+        mkdir -p "$CCACHE_DIR" "$GOCACHE"
 
-        run_compile_with_heartbeat() {
-          local threads="$1"
-          local log_file="$2"
-          local timeout_sec="$3"
+        LOG_FILE="build.log"
 
-          echo "🚀 开始编译 (线程: ${threads}, 日志: ${log_file}, 超时: ${timeout_sec}s)..."
-          timeout "$timeout_sec" make -j"$threads" > "$log_file" 2>&1 &
-          local build_pid=$!
+        run_with_heartbeat() {
+          local cmd="$1"
+          echo "🚀 执行: $cmd"
 
-          # 每 600 秒（10 分钟）打印一次心跳
+          # 后台独立心跳：检测 make 是否在运行
           (
-            trap 'exit 0' TERM INT
-            while kill -0 "$build_pid" 2>/dev/null; do
-              sleep 600 &
-              sleep_pid=$!
-              wait "$sleep_pid" 2>/dev/null
-
-              if kill -0 "$build_pid" 2>/dev/null; then
-                err_cnt=$(grep -ciE "error:|Error [0-9]+|fatal error:|FAILED" "$log_file" 2>/dev/null || true)
-                echo "::group::⏱️ 编译进度 $(date '+%H:%M:%S') [线程: ${threads}]"
-                echo "日志大小: $(du -h "$log_file" 2>/dev/null | cut -f1) | 剩余空间: $(df -h /workdir | awk 'NR==2{print $4}') | 累计报错行: ${err_cnt:-0}"
-                echo "当前正在编译(最后 5 行):"
-                tail -n 5 "$log_file" 2>/dev/null
-                if [ "${err_cnt:-0}" -gt 0 ]; then
-                  echo "⚠️ 最近捕获的错误:"
-                  grep -iE "error:|Error [0-9]+|fatal error:|FAILED" "$log_file" | tail -n 5
-                fi
+            while pgrep -f "make -j" >/dev/null 2>&1; do
+              sleep 300
+              if pgrep -f "make -j" >/dev/null 2>&1; then
+                echo "::group::⏱️ $(date '+%H:%M:%S') 状态心跳"
+                echo "命令: $cmd"
+                echo "CPU/内存: $(top -bn1 | grep -E '^%Cpu|MiB Mem' | tr '\n' ' ')"
+                echo "磁盘: $(df -h /workdir | awk 'NR==2{print $3" / "$4}')"
+                echo "ccache: $(du -sh "$CCACHE_DIR" 2>/dev/null | cut -f1)"
+                echo "日志: $(du -h "$LOG_FILE" 2>/dev/null | cut -f1), $(wc -l < "$LOG_FILE" 2>/dev/null || echo 0) 行"
+                echo "报错数: $(grep -ciE 'error:|fatal error:|FAILED' "$LOG_FILE" 2>/dev/null || true)"
+                tail -n 3 "$LOG_FILE" 2>/dev/null
                 echo "::endgroup::"
               fi
             done
           ) &
-          local monitor_pid=$!
+          local monitor=$!
 
-          wait "$build_pid"
-          local status=$?
-          kill "$monitor_pid" 2>/dev/null || true
-          wait "$monitor_pid" 2>/dev/null || true
-          return $status
+          set -o pipefail
+          bash -c "$cmd" 2>&1 | tee "$LOG_FILE"
+          local code=$?
+          set +o pipefail
+
+          kill "$monitor" 2>/dev/null || true
+          wait "$monitor" 2>/dev/null || true
+          return $code
         }
 
-        # 1. 多线程编译（最多 310 分钟 = 18600 秒）
-        run_compile_with_heartbeat $(nproc) "build.log" 18600
-        BUILD_STATUS=$?
+        run_with_heartbeat "make -j$(nproc)" && STATUS=0 || STATUS=$?
 
-        if [ $BUILD_STATUS -eq 124 ]; then
-          echo "::error::多线程编译超时！最后 200 行日志："
-          tail -n 200 build.log
+        if [ "$STATUS" -ne 0 ]; then
+          echo "::warning::多线程失败，单线程重试..."
+          run_with_heartbeat "make -j1" && STATUS=0 || STATUS=$?
+        fi
+
+        if [ "$STATUS" -ne 0 ]; then
+          echo "::warning::单线程也失败，详细日志重试..."
+          run_with_heartbeat "make -j1 V=s" && STATUS=0 || STATUS=$?
+        fi
+
+        if [ "$STATUS" -ne 0 ]; then
+          echo "::error::编译失败"
+          tail -n 100 build.log
           exit 1
         fi
 
-        # 2. 多线程失败则降级单线程续编（最多 120 分钟 = 7200 秒）
-        if [ $BUILD_STATUS -ne 0 ]; then
-          echo "::warning::多线程编译失败 (退出码 $BUILD_STATUS)，降级为单线程续编..."
-          run_compile_with_heartbeat 1 "build_single.log" 7200
-          SINGLE_STATUS=$?
-
-          if [ $SINGLE_STATUS -ne 0 ]; then
-            echo "::error::编译失败！输出关键报错信息："
-            if [ -s build_single.log ]; then
-              echo "::group::单线程编译最后 150 行"
-              tail -n 150 build_single.log
-              echo "::endgroup::"
-              echo "::group::单线程关键报错上下文"
-              grep -n -C 5 -iE "error:|Error [0-9]+|fatal error:|FAILED" build_single.log | tail -n 80
-              echo "::endgroup::"
-            else
-              echo "::group::多线程编译最后 150 行"
-              tail -n 150 build.log
-              echo "::endgroup::"
-              echo "::group::多线程关键报错上下文"
-              grep -n -C 5 -iE "error:|Error [0-9]+|fatal error:|FAILED" build.log | tail -n 80
-              echo "::endgroup::"
-            fi
-            exit 1
-          fi
-        fi
-
         echo "✅ 编译成功！"
-        echo "::group::⚠️ 编译警告汇总 (前 50 条)"
-        grep -iE "warning:" build.log | head -n 50 || echo "无警告"
-        echo "::endgroup::"
-
         echo "status=success" >> $GITHUB_OUTPUT
         grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
@@ -245,7 +248,7 @@ jobs:
         path: /workdir/openwrt/.ccache
         key: ${{ steps.cache-restore.outputs.cache-primary-key }}
 
-    # 失败或取消时上传完整日志，方便排查
+    # 失败或取消时上传完整日志
     - name: Upload build log if failed
       if: failure() || cancelled()
       uses: actions/upload-artifact@v4
@@ -253,7 +256,6 @@ jobs:
         name: Build_Failure_Log
         path: |
           /workdir/openwrt/build.log
-          /workdir/openwrt/build_single.log
           /workdir/openwrt/download.log
           /workdir/openwrt/feeds.log
           /workdir/openwrt/install.log
