@@ -101,7 +101,13 @@ jobs:
       run: |
         cd openwrt && ./scripts/feeds install -a > install.log 2>&1
         grep -iE "error|warning|fail" install.log || echo "Feeds install completed."
-
+    - name: Upgrade Golang toolchain for xray-core
+      run: |
+        cd openwrt
+        echo "正在升级 Golang 工具链..."
+        rm -rf feeds/packages/lang/golang
+        git clone https://github.com/sbwml/packages_lang_golang -b 22.x feeds/packages/lang/golang
+        echo "Golang 工具链已替换为 22.x 分支"
     - name: Load custom configuration
       run: |
         [ -e files ] && mv files openwrt/files
