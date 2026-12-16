@@ -101,13 +101,13 @@ jobs:
       run: |
         cd openwrt && ./scripts/feeds install -a > install.log 2>&1
         grep -iE "error|warning|fail" install.log || echo "Feeds install completed."
-    - name: Upgrade Golang toolchain for xray-core
+        
+    - name: Upgrade Golang toolchain
       run: |
         cd openwrt
-        echo "正在升级 Golang 工具链..."
         rm -rf feeds/packages/lang/golang
         git clone https://github.com/sbwml/packages_lang_golang -b 22.x feeds/packages/lang/golang
-        echo "Golang 工具链已替换为 22.x 分支"
+        
     - name: Load custom configuration
       run: |
         [ -e files ] && mv files openwrt/files
@@ -115,24 +115,7 @@ jobs:
         chmod +x $DIY_P2_SH
         cd openwrt
         $GITHUB_WORKSPACE/$DIY_P2_SH
-
-    # 修复 xray-core 在 Go 1.23+ 的 //go:linkname 兼容问题
-    - name: Fix xray-core for Go 1.23+
-      run: |
-        cd openwrt
-        XRAY_MK="feeds/packages/net/xray-core/Makefile"
-        if [ -f "$XRAY_MK" ]; then
-          echo "Patching xray-core Makefile..."
-          if grep -q "GO_PKG_LDFLAGS:=" "$XRAY_MK"; then
-            sed -i 's|GO_PKG_LDFLAGS:=|GO_PKG_LDFLAGS:=-checklinkname=0 |' "$XRAY_MK"
-          else
-            sed -i '/include \$(TOPDIR)\/rules.mk/a GO_PKG_LDFLAGS:=-checklinkname=0' "$XRAY_MK"
-          fi
-          grep "GO_PKG_LDFLAGS" "$XRAY_MK" || true
-        else
-          echo "xray-core Makefile not found, skipping."
-        fi
-
+        
     - name: SSH connection to Actions
       uses: P3TERX/ssh2actions@v1.0.0
       if: (github.event.inputs.ssh == 'true' && github.event.inputs.ssh != 'false') || contains(github.event.action, 'ssh')
