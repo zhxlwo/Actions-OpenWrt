@@ -181,13 +181,11 @@ jobs:
               sleep 300
               if pgrep -f "make -j" >/dev/null 2>&1; then
                 echo "::group::⏱️ $(date '+%H:%M:%S') 状态心跳"
-                echo "命令: $cmd"
                 echo "CPU/内存: $(top -bn1 | grep -E '^%Cpu|MiB Mem' | tr '\n' ' ')"
-                echo "磁盘: $(df -h /workdir | awk 'NR==2{print $3" / "$4}')"
+                echo "磁盘: 已用 $(df -h /workdir | awk 'NR==2{print $3}') | 可用 $(df -h /workdir | awk 'NR==2{print $4}') | 使用率 $(df -h /workdir | awk 'NR==2{print $5}')"
                 echo "ccache: $(du -sh "$CCACHE_DIR" 2>/dev/null | cut -f1)"
                 echo "日志: $(du -h "$LOG_FILE" 2>/dev/null | cut -f1), $(wc -l < "$LOG_FILE" 2>/dev/null || echo 0) 行"
                 echo "报错数: $(grep -ciE 'error:|fatal error:|FAILED' "$LOG_FILE" 2>/dev/null || true)"
-                tail -n 3 "$LOG_FILE" 2>/dev/null
                 echo "::endgroup::"
               fi
             done
